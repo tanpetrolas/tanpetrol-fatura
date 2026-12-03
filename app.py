@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
+from google.oauth2.credentials import Credentials as UserCredentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 import pdfplumber
@@ -30,20 +31,24 @@ def get_turkey_time():
 
 # --- BAĞLANTILAR (SHEETS & DRIVE) ---
 def get_google_services():
-    scope = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive"
-    ]
+    # 1. Google Sheets (Servis Hesabı)
+    scope_sheets = ["https://www.googleapis.com/auth/spreadsheets"]
     creds_dict = st.secrets["gcp_service_account"]
-    creds = Credentials.from_service_account_info(creds_dict, scopes=scope)
-    
-    # Google Sheets
-    client = gspread.authorize(creds)
+    sa_creds = Credentials.from_service_account_info(creds_dict, scopes=scope_sheets)
+    client = gspread.authorize(sa_creds)
     sheet = client.open("Fatura Sistemi").sheet1
     users_sheet = client.open("Fatura Sistemi").worksheet("Kullanıcılar")
     
-    # Google Drive
-    drive_service = build('drive', 'v3', credentials=creds)
+    # 2. Google Drive (Kendi Gmail Kotan - OAuth)
+    oauth_info = st.secrets["oauth_drive"]
+    user_creds = UserCredentials(
+        token=None,
+        refresh_token=oauth_info["refresh_token"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=oauth_info["client_id"],
+        client_secret=oauth_info["client_secret"]
+    )
+    drive_service = build('drive', 'v3', credentials=user_creds)
     
     return sheet, users_sheet, drive_service
 
@@ -60,7 +65,6 @@ def upload_to_drive(drive_service, file_bytes, filename, mime_type="application/
         fields='id, webViewLink'
     ).execute()
     
-    # Linki herkesin (linke sahip olanların) görüntüleyebilmesi için yetki ver
     drive_service.permissions().create(
         fileId=uploaded_file.get('id'),
         body={'type': 'anyone', 'role': 'reader'}
@@ -90,7 +94,7 @@ def format_tl(val):
 def create_ref_no():
     return f"TAN-{get_turkey_time().strftime('%Y%m%d')}-{os.urandom(2).hex().upper()}"
 
-# --- OCR: PDF OKUMA (BELLEKTEN DOĞRUDAN) ---
+# --- OCR: PDF OKUMA ---
 def extract_data_from_pdf(file_bytes):
     data = {"fatura_no": "", "tarih": "", "tutar": "", "cari": ""}
     try:
@@ -215,10 +219,8 @@ def main():
                             temiz_tarih = f_tarih.replace("-", ".").replace("/", ".")
                             su_an = get_turkey_time().strftime("%d.%m.%Y %H:%M")
                             
-                            # Dosyayı Google Drive'a yükle ve linkini al
                             drive_link = upload_to_drive(drive_service, file_bytes, f"{f_no}_{uploaded_file.name}")
                             
-                            # İlk onaycı: Murat
                             yeni_satir = [
                                 temiz_tarih, su_an, f_no, f_cari, parse_tutar(f_tutar),
                                 "Murat Onayı Bekleniyor",
@@ -244,137 +246,4 @@ def main():
                             st.markdown("---")
                             if str(row.get('Murat Notu', '')).strip(): st.markdown(f"🗣️ **Murat:** {row['Murat Notu']}")
                             if str(row.get('Caner Notu', '')).strip(): st.markdown(f"🗣️ **Caner:** {row['Caner Notu']}")
-                            if str(row.get('Tanıl Notu', '')).strip(): st.markdown(f"🗣️ **Tanıl:** {row['Tanıl Notu']}")
-                        
-                        with c2:
-                            fatura_link = str(row.get('Fatura PDF', '')).strip()
-                            if fatura_link.startswith("http"):
-                                st.link_button("📄 Orijinal Faturayı Aç (Drive)", fatura_link, use_container_width=True)
-                            
-                            ek_linkleri = str(row.get('Ek Dosya', '')).strip()
-                            if ek_linkleri:
-                                for idx_ek, link in enumerate([e.strip() for e in ek_linkleri.split("|") if e.strip()]):
-                                    if link.startswith("http"):
-                                        st.link_button(f"📎 Onaycı Ekini Aç #{idx_ek+1}", link, use_container_width=True)
-
-            st.markdown("---")
-            st.subheader("📊 Tüm Kayıtlar Tablosu")
-            if not df.empty:
-                output = io.BytesIO()
-                with pd.ExcelWriter(output, engine='xlsxwriter') as writer: df.drop(columns=['GSheet_Row'], errors='ignore').to_excel(writer, index=False, sheet_name='Faturalar')
-                st.download_button(label="📥 Tüm Listeyi Excel Olarak İndir", data=output.getvalue(), file_name=f"Rapor_{get_turkey_time().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                st.dataframe(df.drop(columns=['GSheet_Row'], errors='ignore').style.format({"Tutar": format_tl}), use_container_width=True)
-
-    # ---------------------------------------------------------
-    # 2. ONAYCI EKRANLARI (MURAT -> CANER -> TANIL)
-    # ---------------------------------------------------------
-    else:
-        st.header("📋 Onayınızda Bekleyen Faturalar")
-        bekleyenler = df[df['Durum'] == f"{user_info['RealName']} Onayı Bekleniyor"]
-        
-        if bekleyenler.empty:
-            st.success("🎉 Harika! Şu an onayınızı bekleyen fatura bulunmuyor.")
-        else:
-            for i, row in bekleyenler.iterrows():
-                with st.expander(f"📄 {row['Cari']} - {format_tl(row['Tutar'])} (Fatura No: {row['Fatura No']})", expanded=False):
-                    c1, c2 = st.columns(2)
-                    
-                    with c1:
-                        st.markdown(f"**Fatura Tarihi:** {row['Fatura Tarihi']}")
-                        if row.get('Muhasebe Notu'): st.markdown(f"**Muhasebe Notu:** *{row['Muhasebe Notu']}*")
-                        
-                        try:
-                            yukleme_t = datetime.strptime(str(row['Sisteme Yüklenme Zamanı']), "%d.%m.%Y %H:%M")
-                            fark = get_turkey_time().replace(tzinfo=None) - yukleme_t
-                            st.markdown(f"⏳ **Geçen Süre:** {fark.days} gün, {fark.seconds//3600} saat")
-                        except: pass
-                    
-                    with c2:
-                        fatura_link = str(row.get('Fatura PDF', '')).strip()
-                        if fatura_link.startswith("http"):
-                            st.link_button("📄 Orijinal Faturayı Aç / İndir", fatura_link, use_container_width=True)
-                        else:
-                            st.warning("Fatura linki bulunamadı.")
-
-                        ek_linkleri = str(row.get('Ek Dosya', '')).strip()
-                        if ek_linkleri:
-                            for idx_ek, link in enumerate([e.strip() for e in ek_linkleri.split("|") if e.strip()]):
-                                if link.startswith("http"):
-                                    st.link_button(f"📎 Eki Aç #{idx_ek+1}", link, use_container_width=True)
-
-                        st.markdown("---")
-                        if str(row.get('Murat Notu', '')).strip(): st.markdown(f"🗣️ **Murat:** {row['Murat Notu']}")
-                        if str(row.get('Caner Notu', '')).strip(): st.markdown(f"🗣️ **Caner:** {row['Caner Notu']}")
-                        if str(row.get('Tanıl Notu', '')).strip(): st.markdown(f"🗣️ **Tanıl:** {row['Tanıl Notu']}")
-                    
-                    st.markdown("---")
-                    ek_belge = st.file_uploader("📎 Ek Yükleyebilirsiniz (Sözleşme, Rapor vb.)", key=f"ek_up_{i}")
-                    onay_notu = st.text_input("Notunuz:", key=f"not_{i}")
-                    
-                    col_onay, col_red, col_iade = st.columns(3)
-                    
-                    # Not sütunu indeksi: Murat=8 (H), Caner=9 (I), Tanıl=10 (J)
-                    col_idx = 8 if "Murat" in user_info['RealName'] else (9 if "Caner" in user_info['RealName'] else 10)
-                    
-                    if col_onay.button("✅ ONAYLA", key=f"ok_{i}", use_container_width=True):
-                        with st.spinner("İşleniyor..."):
-                            idx = row['GSheet_Row']
-                            next_status = ""
-                            ref_no = ""
-                            
-                            if "Murat" in user_info['RealName']: next_status = "Caner Onayı Bekleniyor"
-                            elif "Caner" in user_info['RealName']: next_status = "Tanıl Onayı Bekleniyor"
-                            elif "Tanıl" in user_info['RealName']: 
-                                next_status = "Tamamlandı"
-                                ref_no = create_ref_no()
-                            
-                            sheet.update_cell(idx, 6, next_status)
-                            sheet.update_cell(idx, col_idx, onay_notu)
-                            if ref_no: sheet.update_cell(idx, 13, ref_no)
-                            
-                            if ek_belge:
-                                isim_temiz = ek_belge.name.replace(" ", "_").replace("|", "")
-                                ek_isim = f"EK_{row['Fatura No']}_{user_info['RealName'].split()[0]}_{isim_temiz}"
-                                ek_drive_link = upload_to_drive(drive_service, ek_belge.getvalue(), ek_isim, ek_belge.type)
-                                
-                                mevcut_ekler = str(row.get('Ek Dosya', '')).strip()
-                                yeni_ek_listesi = f"{mevcut_ekler} | {ek_drive_link}" if mevcut_ekler else ek_drive_link
-                                sheet.update_cell(idx, 12, yeni_ek_listesi) 
-                            
-                            st.success("Onaylandı!")
-                            st.rerun()
-
-                    if col_red.button("❌ REDDET", key=f"red_{i}", use_container_width=True):
-                        idx = row['GSheet_Row']
-                        sheet.update_cell(idx, 6, "Reddedildi")
-                        if onay_notu:
-                            sheet.update_cell(idx, col_idx, f"RED: {onay_notu}")
-                        st.error("Reddedildi.")
-                        st.rerun()
-
-                    with col_iade:
-                        iade_listesi = ["Muhasebe"]
-                        if "Caner" in user_info['RealName']: iade_listesi = ["Muhasebe", "Murat"]
-                        elif "Tanıl" in user_info['RealName']: iade_listesi = ["Muhasebe", "Murat", "Caner"]
-
-                        kime = st.selectbox("Kime İade Edilecek?", iade_listesi, key=f"iade_kime_{i}")
-                        
-                        if st.button("↪️ GERİ GÖNDER", key=f"iade_btn_{i}", use_container_width=True):
-                            idx = row['GSheet_Row']
-                            target_status = f"{kime} Onayı Bekleniyor" if kime != "Muhasebe" else "Muhasebe'ye Geri Gönderildi"
-                            
-                            sheet.update_cell(idx, 6, target_status)
-                            sheet.update_cell(idx, col_idx, f"↪️ İADE NOTU ({kime}'e): {onay_notu}")
-                            
-                            st.warning(f"Fatura {kime} personeline iade edildi.")
-                            st.rerun()
-
-    # --- ORTAK ALAN: TÜM KAYITLAR ARŞİVİ ---
-    st.markdown("---")
-    if user_info['Role'] != "Muhasebe":
-        st.subheader("📊 Tüm Fatura Kayıtları (Arşiv Listesi)")
-        if not df.empty:
-            st.dataframe(df.drop(columns=['GSheet_Row'], errors='ignore').style.format({"Tutar": format_tl}), use_container_width=True)
-
-if __name__ == "__main__":
-    main()
+                            if str(row.get('Tanıl Notu', '')).strip(): st.markdown(f"🗣️ **Tanıl:** {
